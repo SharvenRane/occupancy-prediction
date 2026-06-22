@@ -1,47 +1,64 @@
+"""A small voxel based occupancy prediction model.
+
+The model takes a 2D sensor view of shape (C, H, W) and predicts a 3D
+occupancy grid of shape (D, H, W). It does this with a 2D convolutional
+encoder that keeps the H and W resolution, followed by a head that lifts the
+per pixel features into a depth column of D logits. So every (h, w) location
+predicts a full column of occupancy along the depth axis.
+
+This is deliberately compact so it trains in seconds on CPU, but the structure
+is the real thing you would use for an occupancy head: encode the observation,
+then decode a voxel volume.
 """
-Occupancy Prediction - Model Architecture
-"""
+
+from __future__ import annotations
+
 import torch
-import torch.nn as nn
-import timm
-from einops import rearrange
+from torch import nn
 
 
-class OccupancyPrediction(nn.Module):
-    """
-    Main model for occupancy prediction.
-    """
+class OccupancyNet(nn.Module):
+    """Predict a (D, H, W) occupancy volume from a (C, H, W) sensor view."""
 
-    def __init__(self, config):
+    def __init__(self, in_channels: int = 4, depth: int = 8, width: int = 32):
         super().__init__()
-        self.config = config
-        self.encoder = timm.create_model(
-            config.backbone,
-            pretrained=config.pretrained,
-            features_only=True
+        self.in_channels = in_channels
+        self.depth = depth
+
+        self.encoder = nn.Sequential(
+            nn.Conv2d(in_channels, width, kernel_size=3, padding=1),
+            nn.BatchNorm2d(width),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(width, width, kernel_size=3, padding=1),
+            nn.BatchNorm2d(width),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(width, width, kernel_size=3, padding=1),
+            nn.BatchNorm2d(width),
+            nn.ReLU(inplace=True),
         )
-        self.head = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Linear(self.encoder.feature_info[-1]["num_chs"], config.num_classes)
-        )
+        # Lift each pixel's feature vector into D depth logits.
+        self.head = nn.Conv2d(width, depth, kernel_size=1)
 
-    def forward(self, x):
-        features = self.encoder(x)
-        out = self.head(features[-1])
-        return out
+    def forward(self, sensor: torch.Tensor) -> torch.Tensor:
+        """Args:
+            sensor: (N, C, H, W) float tensor.
 
-    def extract_features(self, x):
-        features = self.encoder(x)
-        pooled = nn.functional.adaptive_avg_pool2d(features[-1], 1)
-        return pooled.flatten(1)
+        Returns:
+            logits: (N, D, H, W) float tensor of occupancy logits.
+        """
+        if sensor.dim() != 4:
+            raise ValueError(f"expected 4D (N, C, H, W) input, got {sensor.dim()}D")
+        if sensor.shape[1] != self.in_channels:
+            raise ValueError(
+                f"expected {self.in_channels} input channels, got {sensor.shape[1]}"
+            )
+        feats = self.encoder(sensor)  # (N, width, H, W)
+        logits = self.head(feats)  # (N, D, H, W)
+        return logits
 
-
-def build_model(config):
-    model = OccupancyPrediction(config)
-    if config.get("checkpoint"):
-        state = torch.load(config.checkpoint, map_location="cpu")
-        model.load_state_dict(state["model"])
-    return model
-
-# update 7
+    @torch.no_grad()
+    def predict_occupancy(self, sensor: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
+        """Return a binary (N, D, H, W) occupancy grid."""
+        self.eval()
+        probs = torch.sigmoid(self.forward(sensor))
+        return (probs >= threshold).float()
